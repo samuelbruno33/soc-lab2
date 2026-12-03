@@ -28,11 +28,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-
 #include "usbd_cdc_if.h"
 #include "cs43l22.h"
 #include "math.h"
@@ -43,34 +40,17 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-/* Operating mode for LED_BLINK (PD12) */
+// Operating mode for LED_BLINK (PD12)
 typedef enum
 {
-  LED_MODE_PWM = 0,
-  LED_MODE_MANUAL
-} led_mode_t;
-
-/* Command table entry mapping serial command strings to handler functions */
-typedef struct
-{
-  const char *name;
-  void (*handler)(void);
-} serial_command_t;
+  LED_MODE_PWM = 0, // LED_BLINK driven by TIM10 software PWM
+  LED_MODE_MANUAL   // LED_BLINK controlled manually via ledon/ledoff or USER_BTN
+} LedMode_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define LINE_BUFFER_SIZE 256
-
-/* TIM10 software PWM tick frequency: 168 MHz / (16799 + 1) = 10 kHz */
-#define TIM10_TICK_HZ          10000U
-
-/* Debounce window (ms) for USER_BTN toggle in manual LED mode */
-#define BTN_DEBOUNCE_MS        50U
-
-/* Number of preset PWM frequencies and duty cycles */
-#define NUM_PWM_FREQS          3U
-#define NUM_PWM_DUTIES         3U
 
 // macros to define the sine signal
 #define FAST_SIN_FREQ 1000
@@ -79,6 +59,15 @@ typedef struct
 #define SAMPLING_RATE 48000
 #define AUDIO_BUFFER_LENGTH SAMPLING_RATE / SLOW_SIN_FREQ
 
+// TIM10 tick rate: 168 MHz / (PSC 16799 + 1) = 10 kHz (0.1 ms/tick)
+#define TIM10_TICK_HZ        10000.0f
+#define PWM_MIN_TICKS        1U
+#define PWM_MAX_ARR          65535U
+#define PWM_NUM_FREQ_PRESETS 3U
+#define PWM_NUM_DUTY_PRESETS 3U
+
+// Software debounce window for USER_BTN (milliseconds)
+#define BTN_DEBOUNCE_MS      50U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -92,44 +81,49 @@ typedef struct
 const uint8_t ISR_FLAG_RX    = 0x01;  // Received data
 const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed
 const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 Period elapsed
-const uint8_t ISR_FLAG_BTN   = 0x08;  // USER_BTN EXTI interrupt
+const uint8_t ISR_FLAG_BTN   = 0x08;  // USER_BTN EXTI edge detected
 
 // This is the only variable that we will modify both in the ISR and in the main loop
 // It has to be declared volatile to prevent the compiler from optimizing it out.
 volatile uint8_t isr_flags = 0;
 
-/* Latched USER_BTN pin level captured inside EXTI0 ISR */
-static volatile GPIO_PinState btn_exti_state = GPIO_PIN_RESET;
+// Commands that we will receive from the PC (all 13 Lab 2 commands)
+const uint8_t COMMAND_STOP[]        = "stop";       // Go to stop mode
+const uint8_t COMMAND_STANDBY[]     = "standby";    // Go to standby mode
+const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Cycle PWM frequency presets
+const uint8_t COMMAND_CHANGE_DUTY[] = "changedut";  // Cycle PWM duty cycle presets
+const uint8_t COMMAND_PWM_MAN[]     = "pwmman";     // Enable manual frequency measurement
+const uint8_t COMMAND_LED_PWM[]     = "ledpwm";     // Drive LED_BLINK with TIM10 PWM
+const uint8_t COMMAND_LED_MAN[]     = "ledman";     // Switch LED_BLINK to manual mode
+const uint8_t COMMAND_LED_ON[]      = "ledon";      // Turn LED_BLINK ON in manual mode
+const uint8_t COMMAND_LED_OFF[]     = "ledoff";     // Turn LED_BLINK OFF in manual mode
+const uint8_t COMMAND_ACC_ON[]      = "accon";      // Enable accelerometer polling
+const uint8_t COMMAND_ACC_OFF[]     = "accoff";     // Disable accelerometer polling
+const uint8_t COMMAND_MUTE[]        = "mute";       // Mute audio output
+const uint8_t COMMAND_UNMUTE[]      = "unmute";     // Unmute audio output
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
-
-/* Persistent TX buffer for asynchronous USB CDC messages */
-static char usb_tx_buf[128];
-
-/* Preset software PWM frequencies (Hz) and duty cycles (%) */
-static const float pwm_freq_presets[NUM_PWM_FREQS] = { 0.5f, 1.0f, 2.0f };
-static const uint8_t pwm_duty_presets[NUM_PWM_DUTIES] = { 25U, 50U, 75U };
-
-/* Current software PWM state (LED_BLINK on PD12 driven by TIM10) */
-static uint8_t pwm_freq_idx = 0U;
-static uint8_t pwm_duty_idx = 1U;
-static float current_pwm_freq_hz = 0.5f;
-static uint8_t current_pwm_duty_pct = 50U;
-static uint16_t pwm_arr_high = 9999U;
-static uint16_t pwm_arr_low = 9999U;
-static uint8_t pwm_phase_high = 1U;
-
-/* LED_BLINK operating mode and cached manual state */
-static led_mode_t led_mode = LED_MODE_PWM;
-static GPIO_PinState manual_led_state = GPIO_PIN_RESET;
-
-/* Debounce timestamps (ms) for USER_BTN toggle in manual LED mode */
-static uint32_t last_btn_press_tick = 0U;
-static uint32_t last_btn_release_tick = 0U;
+static char tx_buffer[128];                         // Static USB TX buffer for async CDC transfer
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
+
+// Software PWM presets and runtime state for LED_BLINK (TIM10)
+static const float   pwm_freq_presets[PWM_NUM_FREQ_PRESETS] = {0.5f, 1.0f, 2.0f}; // Slow, Medium, Fast (Hz)
+static const uint8_t pwm_duty_presets[PWM_NUM_DUTY_PRESETS] = {25U, 50U, 75U};    // 25%, 50%, 75%
+static uint8_t       pwm_freq_idx  = 0U;            // Active preset index for frequency (starts at 0.5 Hz)
+static uint8_t       pwm_duty_idx  = 1U;            // Active preset index for duty cycle (starts at 50%)
+static float         pwm_freq_hz   = 0.5f;          // Active PWM frequency in Hz
+static uint8_t       pwm_duty_pct  = 50U;           // Active PWM duty cycle in %
+static uint16_t      pwm_arr_high  = 9999U;         // TIM10 ARR value during HIGH phase
+static uint16_t      pwm_arr_low   = 9999U;         // TIM10 ARR value during LOW phase
+static GPIO_PinState pwm_led_state = GPIO_PIN_RESET;// Current output phase of software PWM
+static LedMode_t     led_mode      = LED_MODE_PWM;  // Active LED_BLINK mode
+
+// Software debounce tracking for USER_BTN
+static GPIO_PinState btn_last_state = GPIO_PIN_RESET;
+static uint32_t      btn_last_tick  = 0U;
 
 /* USER CODE END PV */
 
@@ -137,36 +131,24 @@ int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 
-// Interrupt / flag handlers
+// Interrupt handlers
 void handle_new_line(void);
-static void handle_tim10_pwm(void);
-static void handle_user_btn(void);
+void handle_tim10_tick(void);
+void handle_user_btn(void);
 
-// USB feedback helper
-static void usb_send_str(const char *msg);
-
-// Software PWM helpers
-static void pwm_recompute_arr(void);
-static void pwm_start_or_restart(void);
-
-// Serial command handlers (all 13 Table 1 commands)
-static void cmd_stop(void);
-static void cmd_standby(void);
-static void cmd_change_freq(void);
-static void cmd_change_duty(void);
-static void cmd_pwmman(void);
-static void cmd_ledpwm(void);
-static void cmd_ledman(void);
-static void cmd_ledon(void);
-static void cmd_ledoff(void);
-static void cmd_accon(void);
-static void cmd_accoff(void);
-static void cmd_mute(void);
-static void cmd_unmute(void);
-
-// Low power & audio helpers
+// Commands
 void go_to_stop(void);
+void change_freq(void);
+void change_duty(void);
+void set_led_mode_pwm(void);
+void set_led_mode_manual(void);
+void led_manual_set(GPIO_PinState state);
+
+// Helper functions
 void init_codec_and_play(void);
+void update_pwm_timings(void);
+void restart_tim10_pwm(void);
+void send_usb_response(const char *msg);
 
 /* USER CODE END PFP */
 
@@ -213,40 +195,46 @@ int main(void)
   MX_TIM10_Init();
   MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
-  /* Compute initial TIM10 reload values and start LED_BLINK software PWM */
-  pwm_recompute_arr();
-  pwm_start_or_restart();
+  // Initialize software PWM timings and start LED_BLINK blinking on TIM10
+  update_pwm_timings();
+  restart_tim10_pwm();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // We check if that there are NO interrupts pending before going into sleep
+    // We check if there are NO interrupts pending before going into sleep
     if (isr_flags == 0)
     {
       // Go to sleep, waiting for interrupt (WFI).
-      HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON,PWR_SLEEPENTRY_WFI);
+      HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
     }
 
-    // Handle completed serial command line received via USB CDC
+    // Handle complete command received over USB CDC
     if (isr_flags & ISR_FLAG_RX)
     {
+      __disable_irq();
       isr_flags &= ~ISR_FLAG_RX;
+      __enable_irq();
       handle_new_line();
     }
 
-    // Handle TIM10 period elapsed for LED_BLINK software PWM
+    // Handle TIM10 period elapsed event for software PWM on LED_BLINK
     if (isr_flags & ISR_FLAG_TIM10)
     {
+      __disable_irq();
       isr_flags &= ~ISR_FLAG_TIM10;
-      handle_tim10_pwm();
+      __enable_irq();
+      handle_tim10_tick();
     }
 
-    // Handle USER_BTN EXTI edge (manual LED toggle in ledman mode)
+    // Handle USER_BTN EXTI edge with software debounce
     if (isr_flags & ISR_FLAG_BTN)
     {
+      __disable_irq();
       isr_flags &= ~ISR_FLAG_BTN;
+      __enable_irq();
       handle_user_btn();
     }
     /* USER CODE END WHILE */
@@ -349,296 +337,28 @@ void CDC_ReceiveCallBack(uint8_t *buf, uint32_t len)
   }
 }
 
-/* Command dispatch table covering all 13 Lab 2 serial commands */
-static const serial_command_t serial_commands[] = {
-  { "stop",       cmd_stop },
-  { "standby",    cmd_standby },
-  { "changefreq", cmd_change_freq },
-  { "changedut",  cmd_change_duty },
-  { "pwmman",     cmd_pwmman },
-  { "ledpwm",     cmd_ledpwm },
-  { "ledman",     cmd_ledman },
-  { "ledon",      cmd_ledon },
-  { "ledoff",     cmd_ledoff },
-  { "accon",      cmd_accon },
-  { "accoff",     cmd_accoff },
-  { "mute",       cmd_mute },
-  { "unmute",     cmd_unmute }
-};
-
 /**
- * @brief  Send a persistent/static null-terminated string over USB CDC.
- * @param  msg Pointer to persistent or static string buffer.
- * @retval None
- */
-static void usb_send_str(const char *msg)
+* @brief  Send a null-terminated string over USB CDC using a persistent static buffer
+* @param  msg: null-terminated message string
+* @retval None
+*/
+void send_usb_response(const char *msg)
 {
-  CDC_Transmit_FS((uint8_t *)msg, (uint16_t)strlen(msg));
+  size_t len = strlen(msg);
+  if (len >= sizeof(tx_buffer))
+  {
+    len = sizeof(tx_buffer) - 1U;
+  }
+  memcpy(tx_buffer, msg, len);
+  tx_buffer[len] = '\0';
+  CDC_Transmit_FS((uint8_t *)tx_buffer, (uint16_t)len);
 }
 
 /**
- * @brief  Recompute TIM10 HIGH/LOW ARR values from current PWM frequency and duty.
- * @retval None
- */
-static void pwm_recompute_arr(void)
-{
-  /* Total period in 10 kHz ticks (0.1 ms per tick) */
-  uint32_t period_ticks = (uint32_t)(((float)TIM10_TICK_HZ / current_pwm_freq_hz) + 0.5f);
-  if (period_ticks < 2U)
-  {
-    period_ticks = 2U;
-  }
-
-  /* Split period into HIGH and LOW intervals, clamping each to >= 1 tick */
-  uint32_t high_ticks = (period_ticks * (uint32_t)current_pwm_duty_pct) / 100U;
-  if (high_ticks < 1U)
-  {
-    high_ticks = 1U;
-  }
-  if (high_ticks >= period_ticks)
-  {
-    high_ticks = period_ticks - 1U;
-  }
-  uint32_t low_ticks = period_ticks - high_ticks;
-
-  /* Timer reloads after ARR + 1 ticks; clamp to 16-bit TIM10 maximum */
-  uint32_t arr_h = high_ticks - 1U;
-  uint32_t arr_l = low_ticks - 1U;
-  pwm_arr_high = (arr_h > 0xFFFFU) ? 0xFFFFU : (uint16_t)arr_h;
-  pwm_arr_low  = (arr_l > 0xFFFFU) ? 0xFFFFU : (uint16_t)arr_l;
-}
-
-/**
- * @brief  Reset TIM10 cleanly and start software PWM on LED_BLINK from HIGH phase.
- * @retval None
- */
-static void pwm_start_or_restart(void)
-{
-  /* Stop timer and zero counter before loading new ARR to prevent wraparound */
-  HAL_TIM_Base_Stop_IT(&htim10);
-  __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
-  __HAL_TIM_SET_COUNTER(&htim10, 0U);
-
-  pwm_phase_high = 1U;
-  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
-  __HAL_TIM_SET_AUTORELOAD(&htim10, pwm_arr_high);
-
-  HAL_TIM_Base_Start_IT(&htim10);
-}
-
-/**
- * @brief  TIM10 period elapsed handler: alternates HIGH and LOW PWM phases on LED_BLINK.
- * @retval None
- */
-static void handle_tim10_pwm(void)
-{
-  if (led_mode != LED_MODE_PWM)
-  {
-    return;
-  }
-
-  if (pwm_phase_high)
-  {
-    /* HIGH phase finished -> switch to LOW phase and load LOW duration */
-    pwm_phase_high = 0U;
-    HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_RESET);
-    __HAL_TIM_SET_AUTORELOAD(&htim10, pwm_arr_low);
-  }
-  else
-  {
-    /* LOW phase finished -> switch to HIGH phase and load HIGH duration */
-    pwm_phase_high = 1U;
-    HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
-    __HAL_TIM_SET_AUTORELOAD(&htim10, pwm_arr_high);
-  }
-}
-
-/**
- * @brief  USER_BTN EXTI handler in main loop: toggles LED_BLINK in manual mode.
- * @retval None
- */
-static void handle_user_btn(void)
-{
-  if (led_mode != LED_MODE_MANUAL)
-  {
-    return;
-  }
-
-  uint32_t now = HAL_GetTick();
-  if (btn_exti_state == GPIO_PIN_SET)
-  {
-    /* Accept press only after debounce window since both last press and last release */
-    if ((now - last_btn_press_tick >= BTN_DEBOUNCE_MS) &&
-        (now - last_btn_release_tick >= BTN_DEBOUNCE_MS))
-    {
-      last_btn_press_tick = now;
-      manual_led_state = (manual_led_state == GPIO_PIN_SET) ? GPIO_PIN_RESET : GPIO_PIN_SET;
-      HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
-    }
-  }
-  else
-  {
-    last_btn_release_tick = now;
-  }
-}
-
-/**
- * @brief  Handle possible new command via lookup table.
- * @retval None
- */
-void handle_new_line(void)
-{
-  const size_t num_cmds = sizeof(serial_commands) / sizeof(serial_commands[0]);
-  for (size_t i = 0; i < num_cmds; i++)
-  {
-    if (strcmp((const char *)line_ready_buffer, serial_commands[i].name) == 0)
-    {
-      serial_commands[i].handler();
-      return;
-    }
-  }
-
-  // If we receive an unknown command, we send an error message back to the PC
-  usb_send_str("Unknown command\r\n");
-}
-
-/* --- Command Handlers --- */
-
-static void cmd_stop(void)
-{
-  go_to_stop();
-}
-
-static void cmd_standby(void)
-{
-  /* Implemented in Module 5 */
-  usb_send_str("standby not implemented yet\r\n");
-}
-
-static void cmd_change_freq(void)
-{
-  /* Cycle through the 3 preset PWM frequencies: 0.5 -> 1.0 -> 2.0 Hz */
-  pwm_freq_idx = (uint8_t)((pwm_freq_idx + 1U) % NUM_PWM_FREQS);
-  current_pwm_freq_hz = pwm_freq_presets[pwm_freq_idx];
-  pwm_recompute_arr();
-
-  if (led_mode == LED_MODE_PWM)
-  {
-    pwm_start_or_restart();
-  }
-
-  /* Format frequency in centi-Hz to avoid float printf support in newlib-nano */
-  uint32_t centihz = (uint32_t)(current_pwm_freq_hz * 100.0f + 0.5f);
-  snprintf(usb_tx_buf, sizeof(usb_tx_buf),
-           "PWM freq: %lu.%02lu Hz\r\n",
-           (unsigned long)(centihz / 100U),
-           (unsigned long)(centihz % 100U));
-  usb_send_str(usb_tx_buf);
-}
-
-static void cmd_change_duty(void)
-{
-  /* Cycle through the 3 preset duty cycles: 25% -> 50% -> 75% */
-  pwm_duty_idx = (uint8_t)((pwm_duty_idx + 1U) % NUM_PWM_DUTIES);
-  current_pwm_duty_pct = pwm_duty_presets[pwm_duty_idx];
-  pwm_recompute_arr();
-
-  if (led_mode == LED_MODE_PWM)
-  {
-    pwm_start_or_restart();
-  }
-
-  snprintf(usb_tx_buf, sizeof(usb_tx_buf),
-           "PWM duty: %u%%\r\n",
-           (unsigned int)current_pwm_duty_pct);
-  usb_send_str(usb_tx_buf);
-}
-
-static void cmd_pwmman(void)
-{
-  /* Implemented in Module 2 */
-  usb_send_str("pwmman not implemented yet\r\n");
-}
-
-static void cmd_ledpwm(void)
-{
-  /* Switch LED_BLINK to TIM10 software PWM mode */
-  led_mode = LED_MODE_PWM;
-  pwm_recompute_arr();
-  pwm_start_or_restart();
-  usb_send_str("LED_BLINK mode: PWM\r\n");
-}
-
-static void cmd_ledman(void)
-{
-  /* Switch LED_BLINK to manual mode and stop TIM10 PWM */
-  led_mode = LED_MODE_MANUAL;
-  HAL_TIM_Base_Stop_IT(&htim10);
-  isr_flags &= ~ISR_FLAG_TIM10;
-
-  /* Start manual mode with LED_BLINK OFF */
-  manual_led_state = GPIO_PIN_RESET;
-  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
-  usb_send_str("LED_BLINK mode: MANUAL\r\n");
-}
-
-static void cmd_ledon(void)
-{
-  if (led_mode != LED_MODE_MANUAL)
-  {
-    usb_send_str("LED in PWM mode; send ledman first\r\n");
-    return;
-  }
-
-  manual_led_state = GPIO_PIN_SET;
-  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
-  usb_send_str("LED_BLINK: ON\r\n");
-}
-
-static void cmd_ledoff(void)
-{
-  if (led_mode != LED_MODE_MANUAL)
-  {
-    usb_send_str("LED in PWM mode; send ledman first\r\n");
-    return;
-  }
-
-  manual_led_state = GPIO_PIN_RESET;
-  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
-  usb_send_str("LED_BLINK: OFF\r\n");
-}
-
-static void cmd_accon(void)
-{
-  /* Implemented in Module 4 */
-  usb_send_str("accon not implemented yet\r\n");
-}
-
-static void cmd_accoff(void)
-{
-  /* Implemented in Module 4 */
-  usb_send_str("accoff not implemented yet\r\n");
-}
-
-static void cmd_mute(void)
-{
-  /* Implemented in Module 3 */
-  usb_send_str("mute not implemented yet\r\n");
-}
-
-static void cmd_unmute(void)
-{
-  /* Implemented in Module 3 */
-  usb_send_str("unmute not implemented yet\r\n");
-}
-
-/* --- HAL Interrupt Callbacks (ISR context: keep minimal, set flags only) --- */
-
-/**
- * @brief  HAL Timer period elapsed callback: signals main loop via isr_flags.
- * @param  htim Timer handle that triggered the interrupt.
- * @retval None
- */
+* @brief  Timer period elapsed callback (runs in ISR context: set flags only)
+* @param  htim: pointer to TIM handle
+* @retval None
+*/
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM10)
@@ -652,16 +372,282 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 }
 
 /**
- * @brief  HAL GPIO EXTI callback: latches USER_BTN edge level and signals main loop.
- * @param  GPIO_Pin Pin number that triggered the EXTI interrupt.
- * @retval None
- */
+* @brief  GPIO EXTI callback (runs in ISR context: set flags only)
+* @param  GPIO_Pin: pin that triggered the interrupt
+* @retval None
+*/
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
   if (GPIO_Pin == USER_BTN_Pin)
   {
-    btn_exti_state = HAL_GPIO_ReadPin(USER_BTN_GPIO_Port, USER_BTN_Pin);
     isr_flags |= ISR_FLAG_BTN;
+  }
+}
+
+/**
+* @brief  Recompute TIM10 ARR values for HIGH and LOW phases from pwm_freq_hz and pwm_duty_pct
+* @retval None
+*/
+void update_pwm_timings(void)
+{
+  // Clamp minimum frequency so 16-bit TIM10 ARR never overflows
+  if (pwm_freq_hz < 0.2f)
+  {
+    pwm_freq_hz = 0.2f;
+  }
+
+  uint32_t period_ticks = (uint32_t)lroundf(TIM10_TICK_HZ / pwm_freq_hz);
+  if (period_ticks < 2U)
+  {
+    period_ticks = 2U;
+  }
+
+  uint32_t high_ticks = (period_ticks * (uint32_t)pwm_duty_pct) / 100U;
+  if (high_ticks < PWM_MIN_TICKS)
+  {
+    high_ticks = PWM_MIN_TICKS;
+  }
+  if (high_ticks >= period_ticks)
+  {
+    high_ticks = period_ticks - 1U;
+  }
+
+  uint32_t low_ticks = period_ticks - high_ticks;
+  if (high_ticks > (PWM_MAX_ARR + 1U))
+  {
+    high_ticks = PWM_MAX_ARR + 1U;
+  }
+  if (low_ticks > (PWM_MAX_ARR + 1U))
+  {
+    low_ticks = PWM_MAX_ARR + 1U;
+  }
+
+  // TIM10 counts from 0 to ARR inclusive, so ARR = ticks - 1
+  pwm_arr_high = (uint16_t)(high_ticks - 1U);
+  pwm_arr_low  = (uint16_t)(low_ticks - 1U);
+}
+
+/**
+* @brief  Restart TIM10 cleanly in software PWM mode starting from the HIGH phase
+* @retval None
+*/
+void restart_tim10_pwm(void)
+{
+  HAL_TIM_Base_Stop_IT(&htim10);
+  __HAL_TIM_SET_COUNTER(&htim10, 0U);
+  pwm_led_state = GPIO_PIN_SET;
+  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
+  __HAL_TIM_SET_AUTORELOAD(&htim10, pwm_arr_high);
+  __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
+  HAL_TIM_Base_Start_IT(&htim10);
+}
+
+/**
+* @brief  Advance software PWM state on TIM10 update event
+* @retval None
+*/
+void handle_tim10_tick(void)
+{
+  if (led_mode != LED_MODE_PWM)
+  {
+    return;
+  }
+
+  // Alternate LED state and load the ARR value for the phase that just started
+  if (pwm_led_state == GPIO_PIN_RESET)
+  {
+    pwm_led_state = GPIO_PIN_SET;
+    HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_SET);
+    __HAL_TIM_SET_AUTORELOAD(&htim10, pwm_arr_high);
+  }
+  else
+  {
+    pwm_led_state = GPIO_PIN_RESET;
+    HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_RESET);
+    __HAL_TIM_SET_AUTORELOAD(&htim10, pwm_arr_low);
+  }
+}
+
+/**
+* @brief  Handle USER_BTN state change with software debounce
+* @retval None
+*/
+void handle_user_btn(void)
+{
+  GPIO_PinState current_state = HAL_GPIO_ReadPin(USER_BTN_GPIO_Port, USER_BTN_Pin);
+  uint32_t now = HAL_GetTick();
+
+  // Ignore bounces occurring within BTN_DEBOUNCE_MS or unchanged states
+  if ((current_state == btn_last_state) || ((now - btn_last_tick) < BTN_DEBOUNCE_MS))
+  {
+    return;
+  }
+
+  btn_last_state = current_state;
+  btn_last_tick  = now;
+
+  // Toggle LED_BLINK only on button press (rising edge) and only in manual mode
+  if ((current_state == GPIO_PIN_SET) && (led_mode == LED_MODE_MANUAL))
+  {
+    HAL_GPIO_TogglePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin);
+  }
+}
+
+/**
+* @brief  Cycle PWM frequency across presets (0.5 Hz -> 1.0 Hz -> 2.0 Hz)
+* @retval None
+*/
+void change_freq(void)
+{
+  char msg[64];
+  pwm_freq_idx = (pwm_freq_idx + 1U) % PWM_NUM_FREQ_PRESETS;
+  pwm_freq_hz  = pwm_freq_presets[pwm_freq_idx];
+  update_pwm_timings();
+
+  if (led_mode == LED_MODE_PWM)
+  {
+    restart_tim10_pwm();
+  }
+
+  // Format frequency with integer math to avoid newlib-nano float printf overhead
+  uint32_t freq_tenths = (uint32_t)lroundf(pwm_freq_hz * 10.0f);
+  snprintf(msg, sizeof(msg), "PWM freq: %lu.%lu Hz\r\n",
+           (unsigned long)(freq_tenths / 10U),
+           (unsigned long)(freq_tenths % 10U));
+  send_usb_response(msg);
+}
+
+/**
+* @brief  Cycle PWM duty cycle across presets (25% -> 50% -> 75%)
+* @retval None
+*/
+void change_duty(void)
+{
+  char msg[64];
+  pwm_duty_idx = (pwm_duty_idx + 1U) % PWM_NUM_DUTY_PRESETS;
+  pwm_duty_pct = pwm_duty_presets[pwm_duty_idx];
+  update_pwm_timings();
+
+  if (led_mode == LED_MODE_PWM)
+  {
+    restart_tim10_pwm();
+  }
+
+  snprintf(msg, sizeof(msg), "PWM duty: %u%%\r\n", (unsigned int)pwm_duty_pct);
+  send_usb_response(msg);
+}
+
+/**
+* @brief  Switch LED_BLINK to TIM10 software PWM mode
+* @retval None
+*/
+void set_led_mode_pwm(void)
+{
+  led_mode = LED_MODE_PWM;
+  restart_tim10_pwm();
+  send_usb_response("LED mode: PWM\r\n");
+}
+
+/**
+* @brief  Switch LED_BLINK to manual mode (stops TIM10 PWM)
+* @retval None
+*/
+void set_led_mode_manual(void)
+{
+  led_mode = LED_MODE_MANUAL;
+  HAL_TIM_Base_Stop_IT(&htim10);
+  __disable_irq();
+  isr_flags &= ~ISR_FLAG_TIM10;
+  __enable_irq();
+  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_RESET);
+  send_usb_response("LED mode: MANUAL\r\n");
+}
+
+/**
+* @brief  Set LED_BLINK state manually via serial command
+* @param  state: GPIO_PIN_SET (ON) or GPIO_PIN_RESET (OFF)
+* @retval None
+*/
+void led_manual_set(GPIO_PinState state)
+{
+  if (led_mode != LED_MODE_MANUAL)
+  {
+    send_usb_response("LED in PWM mode (send ledman first)\r\n");
+    return;
+  }
+
+  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, state);
+  send_usb_response((state == GPIO_PIN_SET) ? "LED ON\r\n" : "LED OFF\r\n");
+}
+
+/**
+* @brief  Handle possible new command (full 13-command Lab 2 parser)
+* @retval None
+*/
+void handle_new_line(void)
+{
+  // Ignore empty lines (e.g. standalone CR/LF split across USB packets)
+  if (line_ready_buffer[0] == '\0')
+  {
+    return;
+  }
+
+  if (memcmp(line_ready_buffer, COMMAND_CHANGE_FREQ, sizeof(COMMAND_CHANGE_FREQ)) == 0)
+  {
+    change_freq();
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_CHANGE_DUTY, sizeof(COMMAND_CHANGE_DUTY)) == 0)
+  {
+    change_duty();
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_PWM_MAN, sizeof(COMMAND_PWM_MAN)) == 0)
+  {
+    send_usb_response("pwmman recognized (pending Module 2)\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_PWM, sizeof(COMMAND_LED_PWM)) == 0)
+  {
+    set_led_mode_pwm();
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_MAN, sizeof(COMMAND_LED_MAN)) == 0)
+  {
+    set_led_mode_manual();
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_ON, sizeof(COMMAND_LED_ON)) == 0)
+  {
+    led_manual_set(GPIO_PIN_SET);
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_OFF, sizeof(COMMAND_LED_OFF)) == 0)
+  {
+    led_manual_set(GPIO_PIN_RESET);
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_ACC_ON, sizeof(COMMAND_ACC_ON)) == 0)
+  {
+    send_usb_response("accon recognized (pending Module 4)\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_ACC_OFF, sizeof(COMMAND_ACC_OFF)) == 0)
+  {
+    send_usb_response("accoff recognized (pending Module 4)\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_MUTE, sizeof(COMMAND_MUTE)) == 0)
+  {
+    send_usb_response("mute recognized (pending Module 3)\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_UNMUTE, sizeof(COMMAND_UNMUTE)) == 0)
+  {
+    send_usb_response("unmute recognized (pending Module 3)\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
+  {
+    go_to_stop();
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_STANDBY, sizeof(COMMAND_STANDBY)) == 0)
+  {
+    send_usb_response("standby recognized (pending Module 5)\r\n");
+  }
+  else
+  {
+    // If we receive an unknown command, we send an error message back to the PC
+    send_usb_response("Unknown command\r\n");
   }
 }
 
