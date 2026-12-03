@@ -3,3 +3,7 @@
 compile_commands.json
 .vscode/
 *.bak
+
+.venv/
+
+stm32pio.ini
