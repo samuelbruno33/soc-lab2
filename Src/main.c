@@ -136,8 +136,9 @@ static float         pwm_freq_hz   = 0.5f;          // Frequenza PWM attiva in H
 static uint8_t       pwm_duty_pct  = 50U;           // Duty cycle PWM attivo in %
 static uint16_t      pwm_arr_high  = 9999U;         // ARR di TIM10 durante fase LED ON
 static uint16_t      pwm_arr_low   = 9999U;         // ARR di TIM10 durante fase LED OFF
-static GPIO_PinState pwm_led_state = GPIO_PIN_RESET;// Fase corrente del PWM software
-static LedMode_t     led_mode      = LED_MODE_PWM;  // Modalita' attiva di LED_BLINK
+static GPIO_PinState pwm_led_state    = GPIO_PIN_RESET;// Fase corrente del PWM software
+static GPIO_PinState manual_led_state = GPIO_PIN_RESET;// Ultimo stato manuale di LED_BLINK (ripristinato dopo Stop)
+static LedMode_t     led_mode         = LED_MODE_PWM;  // Modalita' attiva di LED_BLINK
 
 /* --- [HOMEWORK 1] Antirimbalzo software per USER_BTN --- */
 static GPIO_PinState btn_last_state = GPIO_PIN_RESET;
@@ -186,8 +187,10 @@ void acc_enable(void);
 void acc_disable(void);
 void handle_tim11_tick(void);
 
-// Low-power base template
+/* --- [HOMEWORK 5] Gestione Low-Power (Stop / Standby / spegnimento LED) --- */
+void turn_off_all_user_leds(void);
 void go_to_stop(void);
+void go_to_standby(void);
 
 /* USER CODE END PFP */
 
@@ -253,47 +256,46 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // We check if there are NO interrupts pending before going into sleep
-    if (isr_flags == 0)
+    /* --- [HOMEWORK 5] Protezione race condition WFI (Appendice A / Listing 3) --- */
+    // Disabilita IRQ a livello CPU prima di leggere isr_flags: se arriva un interrupt
+    // prima di WFI, resta pending in NVIC e risveglia comunque la CPU subito dopo.
+    __disable_irq();
+    if (isr_flags == 0U)
     {
-      // Go to sleep, waiting for interrupt (WFI).
+      // Sleep mode: CPU ferma, periferiche attive fino al prossimo interrupt
       HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
-    }
-
-    // Handle complete command received over USB CDC
-    if (isr_flags & ISR_FLAG_RX)
-    {
-      __disable_irq();
-      isr_flags &= ~ISR_FLAG_RX;
       __enable_irq();
-      handle_new_line();
     }
-
-    // Handle TIM10 period elapsed event for software PWM on LED_BLINK
-    if (isr_flags & ISR_FLAG_TIM10)
+    else
     {
-      __disable_irq();
-      isr_flags &= ~ISR_FLAG_TIM10;
+      // Copia e azzera atomicamente i flag pendenti prima di riabilitare gli interrupt
+      uint8_t pending_flags = isr_flags;
+      isr_flags = 0U;
       __enable_irq();
-      handle_tim10_tick();
-    }
 
-    // [HOMEWORK 4] Handle TIM11 period elapsed event (10 ms accelerometer polling)
-    if (isr_flags & ISR_FLAG_TIM11)
-    {
-      __disable_irq();
-      isr_flags &= ~ISR_FLAG_TIM11;
-      __enable_irq();
-      handle_tim11_tick();
-    }
+      // [HOMEWORK 1] Comando ricevuto da USB CDC
+      if (pending_flags & ISR_FLAG_RX)
+      {
+        handle_new_line();
+      }
 
-    // Handle USER_BTN EXTI edge with software debounce
-    if (isr_flags & ISR_FLAG_BTN)
-    {
-      __disable_irq();
-      isr_flags &= ~ISR_FLAG_BTN;
-      __enable_irq();
-      handle_user_btn();
+      // [HOMEWORK 1] Overflow TIM10 per PWM software su LED_BLINK
+      if (pending_flags & ISR_FLAG_TIM10)
+      {
+        handle_tim10_tick();
+      }
+
+      // [HOMEWORK 4] Overflow TIM11 ogni 10 ms per campionamento accelerometro
+      if (pending_flags & ISR_FLAG_TIM11)
+      {
+        handle_tim11_tick();
+      }
+
+      // [HOMEWORK 1+2] Fronte su USER_BTN (toggle manuale o misura TIM2 pwmman)
+      if (pending_flags & ISR_FLAG_BTN)
+      {
+        handle_user_btn();
+      }
     }
     /* USER CODE END WHILE */
 
@@ -568,7 +570,8 @@ void handle_user_btn(void)
     // [HOMEWORK 1] Altrimenti, se il LED e' in manuale, esegue toggle di LED_BLINK
     else if (led_mode == LED_MODE_MANUAL)
     {
-      HAL_GPIO_TogglePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin);
+      manual_led_state = (manual_led_state == GPIO_PIN_SET) ? GPIO_PIN_RESET : GPIO_PIN_SET;
+      HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
     }
   }
   else
@@ -725,7 +728,8 @@ void set_led_mode_manual(void)
   __disable_irq();
   isr_flags &= ~ISR_FLAG_TIM10;
   __enable_irq();
-  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, GPIO_PIN_RESET);
+  manual_led_state = GPIO_PIN_RESET;
+  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
   send_usb_response("LED mode: MANUAL\r\n");
 }
 
@@ -742,7 +746,8 @@ void led_manual_set(GPIO_PinState state)
     return;
   }
 
-  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, state);
+  manual_led_state = state;
+  HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
   send_usb_response((state == GPIO_PIN_SET) ? "LED ON\r\n" : "LED OFF\r\n");
 }
 
@@ -812,7 +817,7 @@ void handle_new_line(void)
   }
   else if (memcmp(line_ready_buffer, COMMAND_STANDBY, sizeof(COMMAND_STANDBY)) == 0)
   {
-    send_usb_response("standby recognized (pending Homework 5)\r\n");
+    go_to_standby();
   }
   else
   {
@@ -1046,36 +1051,111 @@ void handle_tim11_tick(void)
   }
 }
 
+/* ============================================================================
+ * [HOMEWORK 5] Low-Power completo: Stop mode (ripristino stato) e Standby mode
+ * ============================================================================ */
+
 /**
-* @brief Go to stop mode
+* @brief  [HOMEWORK 5] Spegne tutti i 4 LED utente prima di entrare in Stop/Standby
 * @retval None
 */
-void go_to_stop()
+void turn_off_all_user_leds(void)
 {
-  // TODO: Make sure all user LEDS are off
-  // To avoid noise during stop mode
-  cs43l22_stop();
+  HAL_GPIO_WritePin(GPIOD,
+                    LED_BLINK_Pin | LED_ACC_X_Pin | LED_ACC_Y_Pin | LED_ACC_Z_Pin,
+                    GPIO_PIN_RESET);
+}
 
-  // Required otherwise the audio wont work after wakeup
+/**
+* @brief  [HOMEWORK 5] Entra in Stop mode salvando/ripristinando audio, PWM, LED e accelerometro
+* @retval None
+*/
+void go_to_stop(void)
+{
+  // Avvisa il PC e attende brevemente il completamento del pacchetto USB prima di spegnere i clock
+  send_usb_response("Entering STOP mode (press USER_BTN to wake)\r\n");
+  HAL_Delay(20U);
+
+  // Ferma tutti i timer e annulla eventuale misura pwmman in sospeso
+  HAL_TIM_Base_Stop_IT(&htim10);
+  HAL_TIM_Base_Stop_IT(&htim11);
+  HAL_TIM_Base_Stop(&htim2);
+  pwm_man_state = PWMMAN_IDLE;
+
+  // Spegne tutti i 4 LED utente per azzerare il consumo dei LED in Stop mode
+  turn_off_all_user_leds();
+
+  // Ferma il codec CS43L22 e deinizializza I2S3 (necessario per evitare rumore e ripristinare DMA)
+  cs43l22_stop();
   HAL_I2S_DeInit(&hi2s3);
 
-  // We disable the systick interrupt before going to stop (1ms tick)
-  // Otherwise we would be woken up every 1ms
+  // Pulisce eventuali flag di timer/pulsante pendenti prima di entrare in Stop
+  __disable_irq();
+  isr_flags &= (uint8_t)~(ISR_FLAG_TIM10 | ISR_FLAG_TIM11 | ISR_FLAG_BTN);
+  __enable_irq();
+
+  // Sospende SysTick (1 ms) altrimenti sveglierebbe la CPU immediatamente
   HAL_SuspendTick();
 
+  // Entra in Stop mode: SRAM e registri preservati, risveglio tramite EXTI0 (USER_BTN)
   HAL_PWR_EnterSTOPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
 
-  // We need to reconfigure the system clock after waking up.
-  // After exiting from stop mode, the system clock is reset to the default
-  // which is not the same we configure in cubeMx, so we do it as done
-  // during the init, by calling SystemClock_Config().
+  // Al risveglio il clock di sistema riparte su HSI (16 MHz): ripristina PLL a 168 MHz e SysTick
   SystemClock_Config();
   HAL_ResumeTick();
 
-  // Required otherwise the audio wont work after wakeup
-  MX_I2S3_Init();
+  // Riallinea il debounce al livello attuale di USER_BTN ed evita che la pressione di wakeup
+  // venga interpretata come toggle manuale o fronte spurio
+  btn_last_state = HAL_GPIO_ReadPin(USER_BTN_GPIO_Port, USER_BTN_Pin);
+  btn_last_tick  = HAL_GetTick();
+  __disable_irq();
+  isr_flags &= (uint8_t)~(ISR_FLAG_TIM10 | ISR_FLAG_TIM11 | ISR_FLAG_BTN);
+  __enable_irq();
 
+  // Ripristina I2S3 e audio CS43L22 con la frequenza e stato mute precedenti
+  MX_I2S3_Init();
   init_codec_and_play();
+
+  // Ripristina stato di LED_BLINK (PWM TIM10 oppure stato manuale salvato)
+  if (led_mode == LED_MODE_PWM)
+  {
+    update_pwm_timings();
+    restart_tim10_pwm();
+  }
+  else
+  {
+    HAL_GPIO_WritePin(LED_BLINK_GPIO_Port, LED_BLINK_Pin, manual_led_state);
+  }
+
+  // Ripristina campionamento accelerometro su TIM11 se era attivo prima di Stop
+  if (acc_enabled != 0U)
+  {
+    __HAL_TIM_SET_COUNTER(&htim11, 0U);
+    __HAL_TIM_CLEAR_FLAG(&htim11, TIM_FLAG_UPDATE);
+    HAL_TIM_Base_Start_IT(&htim11);
+  }
+
+  send_usb_response("Woke up from STOP mode\r\n");
+}
+
+/**
+* @brief  [HOMEWORK 5] Entra in Standby mode (consumo minimo, RAM persa, risveglio solo da RESET)
+* @retval None
+*/
+void go_to_standby(void)
+{
+  send_usb_response("Entering STANDBY mode (press RESET to wake)\r\n");
+  HAL_Delay(20U);
+
+  HAL_TIM_Base_Stop_IT(&htim10);
+  HAL_TIM_Base_Stop_IT(&htim11);
+  HAL_TIM_Base_Stop(&htim2);
+  turn_off_all_user_leds();
+  cs43l22_stop();
+
+  // Pulisce il Wakeup flag prima di entrare in Standby (risveglio tramite pulsante RESET)
+  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WU);
+  HAL_PWR_EnterSTANDBYMode();
 }
 
 /* USER CODE END 4 */
