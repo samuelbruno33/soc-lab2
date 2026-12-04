@@ -146,6 +146,10 @@ static uint32_t      btn_last_tick  = 0U;
 /* --- [HOMEWORK 2] Stato misura manuale frequenza (TIM2 + USER_BTN) --- */
 static PwmManState_t pwm_man_state  = PWMMAN_IDLE;
 
+/* --- [HOMEWORK 4] Stato accelerometro MEMS (TIM11 a 10 ms + BSP) --- */
+static uint8_t acc_initialized = 0U; // 1 se BSP_ACCELERO_Init() ha rilevato il sensore SPI
+static uint8_t acc_enabled     = 0U; // 1 se campionamento a 10 ms (accon) attivo
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -175,6 +179,12 @@ void update_audio_stream(void);
 void init_codec_and_play(void);
 void mute_audio(void);
 void unmute_audio(void);
+
+/* --- [HOMEWORK 4] Accelerometro ogni 10 ms (TIM11) e LED assi X/Y/Z --- */
+void acc_led_clear_all(void);
+void acc_enable(void);
+void acc_disable(void);
+void handle_tim11_tick(void);
 
 // Low-power base template
 void go_to_stop(void);
@@ -230,6 +240,13 @@ int main(void)
 
   /* --- [HOMEWORK 3] Avvio codec audio CS43L22 con sinusoide sincronizzata al PWM (500 Hz) --- */
   init_codec_and_play();
+
+  /* --- [HOMEWORK 4] Inizializzazione accelerometro MEMS via SPI1 (TIM11 parte su "accon") --- */
+  if (BSP_ACCELERO_Init() == ACCELERO_OK)
+  {
+    acc_initialized = 1U;
+  }
+  acc_led_clear_all();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -259,6 +276,15 @@ int main(void)
       isr_flags &= ~ISR_FLAG_TIM10;
       __enable_irq();
       handle_tim10_tick();
+    }
+
+    // [HOMEWORK 4] Handle TIM11 period elapsed event (10 ms accelerometer polling)
+    if (isr_flags & ISR_FLAG_TIM11)
+    {
+      __disable_irq();
+      isr_flags &= ~ISR_FLAG_TIM11;
+      __enable_irq();
+      handle_tim11_tick();
     }
 
     // Handle USER_BTN EXTI edge with software debounce
@@ -766,11 +792,11 @@ void handle_new_line(void)
   }
   else if (memcmp(line_ready_buffer, COMMAND_ACC_ON, sizeof(COMMAND_ACC_ON)) == 0)
   {
-    send_usb_response("accon recognized (pending Homework 4)\r\n");
+    acc_enable();
   }
   else if (memcmp(line_ready_buffer, COMMAND_ACC_OFF, sizeof(COMMAND_ACC_OFF)) == 0)
   {
-    send_usb_response("accoff recognized (pending Homework 4)\r\n");
+    acc_disable();
   }
   else if (memcmp(line_ready_buffer, COMMAND_MUTE, sizeof(COMMAND_MUTE)) == 0)
   {
@@ -916,6 +942,108 @@ void unmute_audio(void)
     cs43l22_unmute();
   }
   send_usb_response("Audio: UNMUTED\r\n");
+}
+
+/* ============================================================================
+ * [HOMEWORK 4] Accelerometro MEMS ogni 10 ms (TIM11 + BSP) e LED assi (PD13/14/15)
+ * ============================================================================ */
+
+/**
+* @brief  [HOMEWORK 4] Spegne tutti i 3 LED dedicati agli assi dell'accelerometro
+* @retval None
+*/
+void acc_led_clear_all(void)
+{
+  HAL_GPIO_WritePin(GPIOD, LED_ACC_X_Pin | LED_ACC_Y_Pin | LED_ACC_Z_Pin, GPIO_PIN_RESET);
+}
+
+/**
+* @brief  [HOMEWORK 4] Abilita la lettura dell'accelerometro ogni 10 ms tramite TIM11
+* @retval None
+*/
+void acc_enable(void)
+{
+  if (acc_initialized == 0U)
+  {
+    if (BSP_ACCELERO_Init() == ACCELERO_OK)
+    {
+      acc_initialized = 1U;
+    }
+    else
+    {
+      send_usb_response("Accelerometer init error\r\n");
+      return;
+    }
+  }
+
+  acc_enabled = 1U;
+  HAL_TIM_Base_Stop_IT(&htim11);
+  __HAL_TIM_SET_COUNTER(&htim11, 0U);
+  __HAL_TIM_CLEAR_FLAG(&htim11, TIM_FLAG_UPDATE);
+  __disable_irq();
+  isr_flags &= ~ISR_FLAG_TIM11;
+  __enable_irq();
+  HAL_TIM_Base_Start_IT(&htim11);
+  send_usb_response("Accelerometer: ON (10 ms)\r\n");
+}
+
+/**
+* @brief  [HOMEWORK 4] Disabilita TIM11 e spegne i 3 LED dell'accelerometro
+* @retval None
+*/
+void acc_disable(void)
+{
+  acc_enabled = 0U;
+  HAL_TIM_Base_Stop_IT(&htim11);
+  __disable_irq();
+  isr_flags &= ~ISR_FLAG_TIM11;
+  __enable_irq();
+  acc_led_clear_all();
+  send_usb_response("Accelerometer: OFF\r\n");
+}
+
+/**
+* @brief  [HOMEWORK 4] Legge X/Y/Z via SPI e accende il singolo LED dell'asse dominante
+* @retval None
+*/
+void handle_tim11_tick(void)
+{
+  if ((acc_enabled == 0U) || (acc_initialized == 0U))
+  {
+    return;
+  }
+
+  int16_t xyz[3] = {0, 0, 0};
+  BSP_ACCELERO_GetXYZ(xyz);
+
+  // Calcolo valore assoluto su int32_t per evitare overflow sul minimo int16 (-32768)
+  int32_t ax = (xyz[0] < 0) ? -(int32_t)xyz[0] : (int32_t)xyz[0];
+  int32_t ay = (xyz[1] < 0) ? -(int32_t)xyz[1] : (int32_t)xyz[1];
+  int32_t az = (xyz[2] < 0) ? -(int32_t)xyz[2] : (int32_t)xyz[2];
+
+  // Se tutte le componenti sono nulle spegne tutti e 3 i LED (specifica 1.2.5)
+  if ((ax == 0) && (ay == 0) && (az == 0))
+  {
+    acc_led_clear_all();
+    return;
+  }
+
+  // Accende solo il LED corrispondente all'asse con modulo massimo
+  if ((ax >= ay) && (ax >= az))
+  {
+    HAL_GPIO_WritePin(LED_ACC_X_GPIO_Port, LED_ACC_X_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOD, LED_ACC_Y_Pin | LED_ACC_Z_Pin, GPIO_PIN_RESET);
+  }
+  else if ((ay >= ax) && (ay >= az))
+  {
+    HAL_GPIO_WritePin(LED_ACC_Y_GPIO_Port, LED_ACC_Y_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOD, LED_ACC_X_Pin | LED_ACC_Z_Pin, GPIO_PIN_RESET);
+  }
+  else
+  {
+    HAL_GPIO_WritePin(LED_ACC_Z_GPIO_Port, LED_ACC_Z_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOD, LED_ACC_X_Pin | LED_ACC_Y_Pin, GPIO_PIN_RESET);
+  }
 }
 
 /**
