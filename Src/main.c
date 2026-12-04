@@ -73,11 +73,16 @@ typedef enum
 #define PWM_MANUAL_MIN_HZ    0.20f    // Frequenza minima (T=5.0 s): sicura per TIM10 16 bit e banda audio
 #define PWM_MANUAL_MAX_HZ    4.00f    // Frequenza massima (T=0.25 s): lampeggio visibile e audio udibile
 
-// macros to define the sine signal (base template, ampliato in Homework 3)
+/* --- [HOMEWORK 3] Sintesi audio sinusoidale CS43L22 (DMA circolare su I2S3) --- */
 #define FAST_SIN_FREQ        1000
 #define SLOW_SIN_FREQ        500
-#define SAMPLING_RATE        48000
-#define AUDIO_BUFFER_LENGTH  SAMPLING_RATE / SLOW_SIN_FREQ
+#define SAMPLING_RATE        48000U   // Frequenza campionamento I2S3 configurata in CubeMX (48 kHz)
+#define AUDIO_FREQ_SCALE     1000.0f  // Fattore di scala: 1 Hz PWM -> 1000 Hz audio
+#define AUDIO_MIN_FREQ_HZ    200.0f   // Limite inferiore udibile (0.20 Hz * 1000)
+#define AUDIO_MAX_FREQ_HZ    4000.0f  // Limite superiore sicuro (4.00 Hz * 1000)
+#define AUDIO_AMPLITUDE      10000.0f // Ampiezza della sinusoide 16-bit signed
+#define AUDIO_MAX_FRAMES     2400U    // Max 2400 frame stereo (~50 ms a 48 kHz = 9.6 KB RAM)
+#define AUDIO_PI             3.14159265358979f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -116,8 +121,11 @@ const uint8_t COMMAND_UNMUTE[]      = "unmute";     // Homework 3: riattiva code
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE];
 static char tx_buffer[128];
 
-// Audio buffer (base template, ampliato in Homework 3)
-int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
+/* --- [HOMEWORK 3] Buffer e stato codec audio CS43L22 --- */
+// Campioni stereo interlacciati (L, R, L, R, ...) per DMA circolare I2S3
+int16_t buffer_audio[2U * AUDIO_MAX_FRAMES];
+static uint32_t audio_num_frames = 2400U; // Numero di frame stereo attivi nel trasferimento DMA
+static uint8_t  audio_muted      = 0U;    // Stato mute persistente (0 = audio attivo, 1 = muto)
 
 /* --- [HOMEWORK 1] Preset e stato del PWM software su LED_BLINK (TIM10) --- */
 static const float   pwm_freq_presets[PWM_NUM_FREQ_PRESETS] = {0.5f, 1.0f, 2.0f}; // Slow, Medium, Fast (Hz)
@@ -160,8 +168,15 @@ void send_usb_response(const char *msg);
 /* --- [HOMEWORK 2] Misura manuale frequenza PWM (pwmman + TIM2) --- */
 void start_pwm_manual_measure(void);
 
-// Helper e Low-power base template
+/* --- [HOMEWORK 3] Sintesi sinusoidale e controllo mute/unmute su CS43L22 --- */
+float get_scaled_audio_freq(void);
+void fill_audio_buffer_from_pwm(void);
+void update_audio_stream(void);
 void init_codec_and_play(void);
+void mute_audio(void);
+void unmute_audio(void);
+
+// Low-power base template
 void go_to_stop(void);
 
 /* USER CODE END PFP */
@@ -212,6 +227,9 @@ int main(void)
   /* --- [HOMEWORK 1] Avvio PWM software su LED_BLINK tramite TIM10 (0.5 Hz, 50% duty) --- */
   update_pwm_timings();
   restart_tim10_pwm();
+
+  /* --- [HOMEWORK 3] Avvio codec audio CS43L22 con sinusoide sincronizzata al PWM (500 Hz) --- */
+  init_codec_and_play();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -564,14 +582,19 @@ void handle_user_btn(void)
         restart_tim10_pwm();
       }
 
+      // [HOMEWORK 3] Aggiorna anche la frequenza della sinusoide audio sul CS43L22
+      update_audio_stream();
+
       uint32_t press_ms = elapsed_ticks / 10U;
       uint32_t centihz  = (uint32_t)lroundf(pwm_freq_hz * 100.0f);
+      uint32_t audio_hz = (uint32_t)lroundf(get_scaled_audio_freq());
       snprintf(msg, sizeof(msg),
-               clamped ? "PWM manual: %lu ms -> %lu.%02lu Hz (clamped)\r\n"
-                       : "PWM manual: %lu ms -> %lu.%02lu Hz\r\n",
+               clamped ? "PWM manual: %lu ms -> %lu.%02lu Hz (clamped) | Audio: %lu Hz\r\n"
+                       : "PWM manual: %lu ms -> %lu.%02lu Hz | Audio: %lu Hz\r\n",
                (unsigned long)press_ms,
                (unsigned long)(centihz / 100U),
-               (unsigned long)(centihz % 100U));
+               (unsigned long)(centihz % 100U),
+               (unsigned long)audio_hz);
       send_usb_response(msg);
     }
   }
@@ -603,7 +626,7 @@ void start_pwm_manual_measure(void)
 */
 void change_freq(void)
 {
-  char msg[64];
+  char msg[80];
 
   // [HOMEWORK 2] Annulla eventuale attesa di misura manuale
   if (pwm_man_state != PWMMAN_IDLE)
@@ -621,11 +644,16 @@ void change_freq(void)
     restart_tim10_pwm();
   }
 
+  // [HOMEWORK 3] Aggiorna la sinusoide audio proporzionale (500 / 1000 / 2000 Hz)
+  update_audio_stream();
+
   // Formatta con interi per evitare float printf di newlib-nano
   uint32_t freq_tenths = (uint32_t)lroundf(pwm_freq_hz * 10.0f);
-  snprintf(msg, sizeof(msg), "PWM freq: %lu.%lu Hz\r\n",
+  uint32_t audio_hz    = (uint32_t)lroundf(get_scaled_audio_freq());
+  snprintf(msg, sizeof(msg), "PWM freq: %lu.%lu Hz | Audio: %lu Hz\r\n",
            (unsigned long)(freq_tenths / 10U),
-           (unsigned long)(freq_tenths % 10U));
+           (unsigned long)(freq_tenths % 10U),
+           (unsigned long)audio_hz);
   send_usb_response(msg);
 }
 
@@ -746,11 +774,11 @@ void handle_new_line(void)
   }
   else if (memcmp(line_ready_buffer, COMMAND_MUTE, sizeof(COMMAND_MUTE)) == 0)
   {
-    send_usb_response("mute recognized (pending Homework 3)\r\n");
+    mute_audio();
   }
   else if (memcmp(line_ready_buffer, COMMAND_UNMUTE, sizeof(COMMAND_UNMUTE)) == 0)
   {
-    send_usb_response("unmute recognized (pending Homework 3)\r\n");
+    unmute_audio();
   }
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
   {
@@ -767,16 +795,127 @@ void handle_new_line(void)
   }
 }
 
-void init_codec_and_play()
+/* ============================================================================
+ * [HOMEWORK 3] Audio sinusoidale CS43L22 sincronizzato col PWM + mute/unmute
+ * ============================================================================ */
+
+/**
+* @brief  [HOMEWORK 3] Converte la frequenza PWM in frequenza audio udibile (x1000 con clamp)
+* @retval Frequenza audio in Hz dentro [AUDIO_MIN_FREQ_HZ, AUDIO_MAX_FREQ_HZ]
+*/
+float get_scaled_audio_freq(void)
+{
+  float audio_freq = pwm_freq_hz * AUDIO_FREQ_SCALE;
+  if (audio_freq < AUDIO_MIN_FREQ_HZ)
+  {
+    audio_freq = AUDIO_MIN_FREQ_HZ;
+  }
+  else if (audio_freq > AUDIO_MAX_FREQ_HZ)
+  {
+    audio_freq = AUDIO_MAX_FREQ_HZ;
+  }
+  return audio_freq;
+}
+
+/**
+* @brief  [HOMEWORK 3] Riempie buffer_audio con un numero intero di cicli della sinusoide
+* @retval None
+*/
+void fill_audio_buffer_from_pwm(void)
+{
+  float audio_freq = get_scaled_audio_freq();
+
+  // Sceglie quanti cicli completi entrano in AUDIO_MAX_FRAMES per evitare click al giro del DMA
+  uint32_t cycles = (uint32_t)floorf(((float)AUDIO_MAX_FRAMES * audio_freq) / (float)SAMPLING_RATE);
+  if (cycles < 1U)
+  {
+    cycles = 1U;
+  }
+
+  uint32_t frames = (uint32_t)lroundf(((float)cycles * (float)SAMPLING_RATE) / audio_freq);
+  if (frames < 12U)
+  {
+    frames = 12U;
+  }
+  if (frames > AUDIO_MAX_FRAMES)
+  {
+    frames = AUDIO_MAX_FRAMES;
+  }
+
+  audio_num_frames = frames;
+  for (uint32_t i = 0U; i < audio_num_frames; i++)
+  {
+    // La fase chiude esattamente su 2*PI*cycles alla fine del buffer -> zero discontinuita'
+    float phase    = (2.0f * AUDIO_PI * (float)cycles * (float)i) / (float)audio_num_frames;
+    int16_t sample = (int16_t)lroundf(AUDIO_AMPLITUDE * sinf(phase));
+    buffer_audio[2U * i]      = sample; // Canale Sinistro (L)
+    buffer_audio[2U * i + 1U] = sample; // Canale Destro (R)
+  }
+}
+
+/**
+* @brief  [HOMEWORK 3] Aggiorna la sinusoide in streaming DMA rispettando lo stato mute/unmute
+* @retval None
+*/
+void update_audio_stream(void)
+{
+  if (get_cs43l22_state() == PLAY)
+  {
+    // Ferma solo il DMA I2S3, rigenera i campioni e riavvia il DMA senza toccare I2C/mute
+    HAL_I2S_DMAStop(&hi2s3);
+    fill_audio_buffer_from_pwm();
+    HAL_I2S_Transmit_DMA(&hi2s3, (uint16_t *)buffer_audio, 2U * audio_num_frames);
+  }
+  else
+  {
+    init_codec_and_play();
+  }
+}
+
+/**
+* @brief  [HOMEWORK 3] Inizializza CS43L22, genera la sinusoide e avvia DMA circolare
+* @retval None
+*/
+void init_codec_and_play(void)
 {
   cs43l22_init();
-  // sine signal
-  for(int i = 0; i < AUDIO_BUFFER_LENGTH;i++)
+  fill_audio_buffer_from_pwm();
+  cs43l22_play(buffer_audio, 2U * audio_num_frames);
+
+  // Ripristina lo stato mute se l'utente aveva silenziato l'audio in precedenza
+  if (audio_muted != 0U)
   {
-    buffer_audio[2 * i] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
-    buffer_audio[2 * i + 1] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
+    cs43l22_mute();
   }
-  cs43l22_play(buffer_audio, 2 * AUDIO_BUFFER_LENGTH);
+}
+
+/**
+* @brief  [HOMEWORK 3] Silenzia il codec audio CS43L22 (comando "mute")
+* @retval None
+*/
+void mute_audio(void)
+{
+  audio_muted = 1U;
+  cs43l22_mute();
+  send_usb_response("Audio: MUTED\r\n");
+}
+
+/**
+* @brief  [HOMEWORK 3] Riattiva il codec audio CS43L22 (comando "unmute")
+* @retval None
+*/
+void unmute_audio(void)
+{
+  audio_muted = 0U;
+  if (get_cs43l22_state() != PLAY)
+  {
+    init_codec_and_play();
+  }
+  else
+  {
+    cs43l22_unmute();
+  }
+  send_usb_response("Audio: UNMUTED\r\n");
 }
 
 /**
